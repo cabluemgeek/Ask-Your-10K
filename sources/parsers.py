@@ -66,8 +66,17 @@ def parse_html_filing(path: Path) -> list[Section]:
     raw = path.read_text(encoding="utf-8", errors="replace")
     soup = BeautifulSoup(raw, "lxml")
 
-    # Drop noise elements: scripts, styles, hidden blocks, table-of-contents anchors.
+    # Drop noise elements: scripts, styles, and SEC's hidden iXBRL metadata blocks.
+    # <ix:header>/<ix:hidden> carry machine-readable tagging (dates, durations,
+    # taxonomy references) that's styled display:none in real browsers -- some
+    # filings (e.g. Microsoft's) put much more of this inline than others (e.g.
+    # Apple's), and without stripping it, this metadata gets scooped up as if it
+    # were visible prose, polluting sections and starving real Item detection.
     for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    for tag in soup.find_all(["ix:header", "ix:hidden"]):
+        tag.decompose()
+    for tag in soup.find_all(style=lambda v: v and "display:none" in v.replace(" ", "").lower()):
         tag.decompose()
 
     sections: list[Section] = []
