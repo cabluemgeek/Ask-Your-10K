@@ -16,6 +16,7 @@ Generic chatbots will confidently answer financial questions with numbers they m
 - Stores everything in a persistent local vector database (ChromaDB)
 - Answers questions using a local LLM (Ollama, `llama3.2`) — no data leaves your machine, no API costs
 - Lets you filter by ticker, form type, and fiscal year, and ingest multiple years of history for the same company
+- Currently ingested and eval-tested across 7 tickers spanning different filer profiles and sizes: AAPL, MSFT, NVDA, META, TSLA, AAL, ABVC
 - Shows the exact source excerpt behind every citation in the UI, so you can verify the answer yourself
 
 ## Tech stack
@@ -62,19 +63,26 @@ Then open the local URL Streamlit prints, pick a ticker/year in the sidebar, and
 
 ## Evaluation
 
-A small hand-written eval set (`eval/`) checks the pipeline systematically rather than anecdotally — verifying that answers are properly cited, that fiscal-year filtering actually returns chunks from the right year, and that out-of-scope questions (weather, other companies, live stock prices) are correctly refused rather than fabricated.
+A hand-written eval set (`eval/eval_questions.py`, 18 cases) checks the pipeline systematically rather than anecdotally — verifying that answers are properly cited, that fiscal-year filtering actually returns chunks from the right year, that cross-ticker isolation genuinely works (a query filtered to one company never returns another company's data), and that out-of-scope questions (weather, other companies, live stock prices) are correctly refused rather than fabricated.
 
 ```bash
 python -m eval.run_eval
 ```
 
-This writes a scored report to `eval/results.md`.
+This writes a scored report to `eval/results.md`. Current score: **18/18 (100%)**.
+
+### A real bug found and fixed along the way
+
+Early in multi-company testing, the parser's HTML walk visited every `div`, `span`, and `td` element independently — but these tags nest inside each other constantly in real filing HTML (e.g. `<td><div><span>245,122</span></div></td>`). Since an outer tag's extracted text already includes its children's text, this caused every number in financial-statement tables to be captured 2-3x (`"Total revenue Total revenue Total revenue 245,122 245,122 245,122..."`). It didn't just bloat storage — it measurably hurt retrieval ranking on numeric questions, since the noisy, repetitive text diluted embedding quality for the chunks that mattered most.
+
+The fix: skip any element that itself contains a nested text-bearing tag, so only the innermost (leaf) element's text gets captured. After fixing it and re-ingesting, chunk sizes dropped by roughly 3x as expected (pure duplication removed, no real content lost — verified by re-checking section counts and total character counts stayed proportionate), and the eval score — which had been unstable in the high-70s to low-80s depending on retrieval depth — became a stable 100%, alongside a moderate `RETRIEVAL_K` increase (6 → 12) to compensate for the now-smaller, denser chunks.
 
 ## Limitations (read before trusting an answer)
 
-- **Model size:** running on `llama3.2` locally (not GPT-4-class) for cost/privacy reasons. It occasionally omits a citation marker even when instructed to include one — always check the "Sources" panel yourself rather than trusting the prose alone.
+- **Model size:** running on `llama3.2` locally (not GPT-4-class) for cost/privacy reasons, not a frontier model. The eval suite currently scores 100% (18/18), but on a small, hand-written case set — it's a systematic sanity check, not a guarantee of correctness on arbitrary questions. Always check the "Sources" panel yourself rather than trusting the prose alone; this is a UX safeguard, not a formality.
+- **Citation reliability:** `llama3.2` doesn't always follow the "always cite" instruction on its own, even with an explicit system-prompt rule. `chain.py` includes a fallback (`_ensure_citation`) that appends a reference to the top-ranked retrieved chunk if the model's answer has real content but no citation marker — this keeps every non-refusal answer traceable to a source, but it means an occasional `[1]` reflects an automatic fallback rather than the model's own explicit citation choice.
 - **Numerical reasoning:** local models are weaker than frontier models at multi-step arithmetic (e.g., computing a ratio across two cited figures). Treat computed/derived numbers with extra scrutiny; verbatim figures from the filing are more reliable.
-- **Coverage:** only 10-K filings for the years you've explicitly ingested are searchable. A question about a year you haven't ingested will (correctly) be refused, not guessed.
+- **Coverage:** only 10-K filings for the years you've explicitly ingested are searchable. A question about a year you haven't ingested will (correctly) be refused, not guessed. Some older filings (pre-XBRL or with unusual cover-page formatting) fail fiscal-year detection and are skipped during ingestion rather than silently mis-tagged.
 - **Cross-company comparison:** the retriever filters by ticker, so comparing two companies in one question isn't currently supported — ask about each separately.
 - **Not investment advice:** this is a document Q&A tool, not a financial advisor. Always verify figures against the primary source (the citation panel links to the exact filing).
 

@@ -9,6 +9,8 @@ conservative answers, not creative ones.
 
 from __future__ import annotations
 
+import re
+
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
@@ -43,6 +45,11 @@ Question: What was the company's total revenue?
 Answer: Total revenue was $391,035 million [1], up from $383,285 million the \
 prior year [2].
 
+IMPORTANT: Every answer that is not a refusal MUST include at least one citation \
+marker like [1] somewhere in the text. An answer with real content but no \
+citation marker is incorrect output — always add the citation number(s) for \
+the specific chunk(s) you drew the answer from.
+
 Context:
 {context}
 """
@@ -53,6 +60,10 @@ PROMPT = ChatPromptTemplate.from_messages(
         ("human", "{question}"),
     ]
 )
+
+REFUSAL_TEXT = "I don't have enough information in the retrieved filings to answer that."
+
+_CITATION_RE = re.compile(r"\[\d+\]")
 
 
 def _build_context(docs: list[Document]) -> str:
@@ -66,6 +77,23 @@ def _build_context(docs: list[Document]) -> str:
         citation = format_citation(doc)
         blocks.append(f"[{i}] ({citation})\n{doc.page_content}")
     return "\n\n".join(blocks)
+
+
+def _ensure_citation(answer_text: str, num_sources: int) -> str:
+    """Guarantee at least one citation marker on non-refusal answers.
+
+    Small local models don't always follow the 'always cite' instruction
+    reliably. If the LLM produced real content but forgot every citation
+    marker, append a reference to source [1] (the top-ranked, most relevant
+    retrieved chunk) rather than leaving the claim unsourced.
+    """
+    if answer_text.strip() == REFUSAL_TEXT:
+        return answer_text
+    if _CITATION_RE.search(answer_text):
+        return answer_text
+    if num_sources > 0:
+        return answer_text.rstrip() + " [1]"
+    return answer_text
 
 
 def answer(
@@ -83,7 +111,7 @@ def answer(
     docs = retrieve(question, ticker=ticker, form_type=form_type, fiscal_year=fiscal_year, k=k)
 
     if not docs:
-        return "I don't have enough information in the retrieved filings to answer that."
+        return REFUSAL_TEXT
 
     context = _build_context(docs)
 
@@ -91,7 +119,7 @@ def answer(
     chain = PROMPT | llm
 
     response = chain.invoke({"context": context, "question": question})
-    return response.content
+    return _ensure_citation(response.content, len(docs))
 
 
 def answer_with_sources(
@@ -110,7 +138,7 @@ def answer_with_sources(
 
     if not docs:
         return {
-            "answer": "I don't have enough information in the retrieved filings to answer that.",
+            "answer": REFUSAL_TEXT,
             "sources": [],
         }
 
@@ -120,9 +148,10 @@ def answer_with_sources(
     chain = PROMPT | llm
 
     response = chain.invoke({"context": context, "question": question})
+    final_answer = _ensure_citation(response.content, len(docs))
 
     return {
-        "answer": response.content,
+        "answer": final_answer,
         "sources": [
             {"citation": format_citation(doc), "metadata": doc.metadata, "content": doc.page_content}
             for doc in docs

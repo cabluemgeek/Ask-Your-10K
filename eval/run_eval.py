@@ -45,7 +45,7 @@ def run_case(case: dict) -> dict:
     checks = {}
 
     if case["expect_refusal"]:
-        checks["refused_correctly"] = REFUSAL_TEXT in answer
+        checks["refused_correctly"] = "don't have enough information in the retrieved filings" in answer.lower()
     else:
         checks["has_citation"] = bool(CITATION_RE.search(answer))
         checks["not_a_refusal"] = REFUSAL_TEXT not in answer

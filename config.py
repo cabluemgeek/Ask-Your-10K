@@ -27,11 +27,11 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL",
 # SEC EDGAR requires a real User-Agent (name + email). Without it, requests are blocked.
 SEC_USER_AGENT = os.getenv(
       "SEC_USER_AGENT",
-      "AskYour10K research@example.com",  # change this to your own
+      "AskYour10K zenatikamelia@gmail.com",  
   )
 
 # --- Retrieval / chunking ---
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
-RETRIEVAL_K = 6
+RETRIEVAL_K = 12
 COLLECTION_NAME = "filings"

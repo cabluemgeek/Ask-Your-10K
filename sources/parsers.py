@@ -67,11 +67,6 @@ def parse_html_filing(path: Path) -> list[Section]:
     soup = BeautifulSoup(raw, "lxml")
 
     # Drop noise elements: scripts, styles, and SEC's hidden iXBRL metadata blocks.
-    # <ix:header>/<ix:hidden> carry machine-readable tagging (dates, durations,
-    # taxonomy references) that's styled display:none in real browsers -- some
-    # filings (e.g. Microsoft's) put much more of this inline than others (e.g.
-    # Apple's), and without stripping it, this metadata gets scooped up as if it
-    # were visible prose, polluting sections and starving real Item detection.
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
     for tag in soup.find_all(["ix:header", "ix:hidden"]):
@@ -84,7 +79,16 @@ def parse_html_filing(path: Path) -> list[Section]:
     sections.append(current)
 
     # Walk every text-bearing element so headings interleaved with paragraphs are captured.
-    for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "div", "span", "td"]):
+    TEXT_TAGS = ["h1", "h2", "h3", "h4", "p", "div", "span", "td"]
+
+    for el in soup.find_all(TEXT_TAGS):
+        # Skip container elements that themselves hold a nested text-bearing tag --
+        # that nested tag will be captured separately by this same loop, so counting
+        # the container too would duplicate its text (e.g. <td><span>245,122</span></td>
+        # would otherwise emit "245,122" twice: once for the span, once for the td).
+        if el.find(TEXT_TAGS):
+            continue
+
         text = el.get_text(" ", strip=True)
         if not text:
             continue
