@@ -1,44 +1,52 @@
-"""Wrapper around sec_edgar_downloader for fetching SEC filings.
-
-SEC EDGAR policy requires a real User-Agent (Name email). Requests with default
-or missing user agents are blocked. Configure via SEC_USER_AGENT in .env.
+"""
+SEC EDGAR client wrapper.
+Downloads 10-K / 10-Q filings and caches them locally.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
+from typing import Optional
 
-from sec_edgar_downloader import Downloader  # type: ignore
+from sec_edgar_downloader import Downloader
 
-import config
-
-
-def get_downloader() -> Downloader:
-    """Build a sec_edgar_downloader.Downloader using the configured User-Agent."""
-    ua = config.SEC_USER_AGENT or "AskYour10K research@example.com"
-    parts = ua.split(maxsplit=1)
-    company_name = parts[0] if parts else "AskYour10K"
-    email = parts[1] if len(parts) > 1 else "research@example.com"
-    return Downloader(company_name, email, download_folder=str(config.DATA_DIR))
+from config import DATA_DIR, USER_AGENT
 
 
-def download_filing(ticker: str, form_type: str, fiscal_year: int | None = None) -> list[Path]:
-    """Download filings of the given form type for a ticker.
-
-    Passes download_details=True so sec_edgar_downloader also fetches the primary
-    HTML document (not just the raw full-submission.txt SGML blob), since parsers.py
-    expects real HTML. Returns the list of downloaded file paths.
+def download_filing(
+    ticker: str,
+    form: str,
+    year: int,
+    data_dir: Optional[Path] = None,
+) -> Path:
     """
-    dl = get_downloader()
-    dl.get(
-        form_type,
-        ticker,
-        after=f"{fiscal_year}-01-01" if fiscal_year else None,
-        download_details=True,
-    )
+    Download a filing from SEC EDGAR and return the directory.
 
-    # Real v5 layout: DATA_DIR/sec-edgar-filings/<ticker>/<form_type>/<accession>/
-    filing_dir = config.DATA_DIR / "sec-edgar-filings" / ticker / form_type
-    if not filing_dir.exists():
-        return []
-    return sorted(filing_dir.rglob("*"))
+    Args:
+        ticker: Stock ticker, e.g., "AAPL"
+        form: Form type, e.g., "10-K" or "10-Q"
+        year: Fiscal year as integer, e.g., 2024
+        data_dir: Override default data directory (optional)
+
+    Returns:
+        Path to the directory containing the downloaded filing(s)
+
+    Raises:
+        Exception: If the SEC request fails
+    """
+    base_dir = data_dir or DATA_DIR
+    output_dir = base_dir / ticker.upper() / form.upper() / str(year)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Extract email from USER_AGENT string (format: "Name email")
+    email = USER_AGENT.split()[-1] if USER_AGENT else "research@example.com"
+
+    # Downloader(company_name, email_address, download_folder)
+    downloader = Downloader(ticker, email, str(output_dir))
+
+    # get(form, ticker_or_cik, limit=1) — get the most recent 1 filing
+    # FIX: download_details=True is required to also save the clean,
+    # parsed primary-document.html alongside full-submission.txt.
+    # Without it, sec-edgar-downloader only saves the raw SGML submission
+    # text file, which ingest.py's .htm/.html/.pdf search can never match.
+    downloader.get(form, ticker, limit=1, download_details=True)
+
+    return output_dir

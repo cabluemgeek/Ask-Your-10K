@@ -1,37 +1,39 @@
-"""Project-wide configuration. The only file that knows paths, model
-  names, and tunables."""
-
-from __future__ import annotations
+"""
+Central configuration for the RAG system.
+All constants load from .env via python-dotenv.
+Every module imports from here — no hard-coded paths or model names elsewhere.
+"""
 
 import os
 from pathlib import Path
+
 from dotenv import load_dotenv
 
-# Load .env once, at import time. .env is gitignored.
+# Load .env into os.environ
 load_dotenv()
 
-# --- Paths ---
-# Resolve relative to this file so the project works no matter where it's
-PROJECT_ROOT = Path(__file__).resolve().parent
-DATA_DIR = PROJECT_ROOT / "data"
-CHROMA_DIR = PROJECT_ROOT / "chroma"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+# ============================================================================
+# Paths
+# ============================================================================
+ROOT_DIR = Path(__file__).resolve().parent
+DATA_DIR = ROOT_DIR / "data"
+CHROMA_DIR = ROOT_DIR / "chroma"
 
-# --- Models ---
+# ============================================================================
+# LLM & Embedding Configuration
+# ============================================================================
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL",
-"sentence-transformers/all-MiniLM-L6-v2")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
-# --- SEC client ---
-# SEC EDGAR requires a real User-Agent (name + email). Without it, requests are blocked.
-SEC_USER_AGENT = os.getenv(
-      "SEC_USER_AGENT",
-      "AskYour10K zenatikamelia@gmail.com",  
-  )
+# ============================================================================
+# Ingestion Configuration
+# ============================================================================
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
+RETRIEVAL_K = int(os.getenv("RETRIEVAL_K", "5"))
+COLLECTION_NAME = os.getenv("COLLECTION_NAME", "filings")
 
-# --- Retrieval / chunking ---
-CHUNK_SIZE = 1000
-CHUNK_OVERLAP = 150
-RETRIEVAL_K = 12
-COLLECTION_NAME = "filings"
+# ============================================================================
+# SEC EDGAR Configuration
+# ============================================================================
+USER_AGENT = os.getenv("USER_AGENT", "AskYour10K research@example.com")

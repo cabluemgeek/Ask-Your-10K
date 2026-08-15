@@ -1,0 +1,21 @@
+[33m1fe2ca0[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m updates and fixes
+[33m9711efd[m Strip hidden iXBRL metadata blocks (ix:header, ix:hidden, display:none) from parsed filings
+[33m10086ee[m[33m ([m[1;31morigin/main[m[33m)[m Re-run eval after prompt fixes: 93% pass rate (13/14), up from 79%
+[33md9e1662[m Fix citation reliability: raise k to 6, add anti-hallucination and no-empty-answer prompt rules
+[33m03e5377[m add persisted chroma vectir store
+[33m6ad6e0f[m changes
+[33m4f74068[m updates
+[33m753f0b1[m Update clone URL in README for local setup
+[33me909233[m Initialize README with project details and usage
+[33m6195440[m Fic chunk count to respect selected query fiscal year
+[33m076abe6[m Ingest all filings since a given year (multi-year support), not just the most recent
+[33m639beea[m Fix fiscal year detection: search parsed Cover Page text instead of raw HTML, normalize non-breaking spaces
+[33m8a5fe21[m Fix .gitignore venv/ pattern; add app.py, fiscal-year detection in ingest.py
+[33m7b538ab[m Add RAG chain + retriever; fix retriever k-shadowing and config indentation
+[33m74fb93f[m Extract get_vectorstore into shared store.py
+[33maf3f6a5[m Add chunking, embedding, and Chroma storage to ingest.py
+[33m2f300be[m Re-freeze requirements after sentence-transformers reinstall
+[33m1896b22[m Minor cleanup: type-ignore comment, trailing blank line
+[33mc1cca63[m Fix section merging: group by Item number, not full heading string
+[33mf773d36[m Re-freeze requirements after lxml reinstall
+[33mae94578[m Initial scaffold: config + SEC client + parser

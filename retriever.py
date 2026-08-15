@@ -1,54 +1,75 @@
-"""Turn the Chroma vector store into a retriever, with optional metadata filtering.
-
-This is what chain.py calls to get the top-k chunks for a question, and what the
-UI's citation panel renders metadata from.
+"""
+Retrieval from Chroma: top-k chunks with optional metadata filtering.
+Chroma 1.x requires single-operator `where` filters, so we wrap multi-key
+filters in `{"$and": [...]}`.
 """
 
-from __future__ import annotations
+from typing import Optional
 
-from langchain_core.documents import Document
+from langchain_chroma import Chroma
+from langchain_huggingface import HuggingFaceEmbeddings
 
-import config
-from store import get_vectorstore
+from config import CHROMA_DIR, COLLECTION_NAME, EMBEDDING_MODEL, RETRIEVAL_K
 
 
-def retrieve(
-    query: str,
-    ticker: str | None = None,
-    form_type: str | None = None,
-    fiscal_year: int | None = None,
-    k: int | None = None,
-) -> list[Document]:
-    """Return the top-k chunks most relevant to query, optionally filtered by metadata.
+def _build_where(ticker: Optional[str] = None, year: Optional[int] = None) -> Optional[dict]:
+    """Build a Chroma 1.x compatible `where` filter.
 
-    Filters are combined with AND when more than one is given. Pass None (the
-    default) for any filter you don't want to apply -- e.g. retrieve(q, ticker="AAPL")
-    searches only AAPL's filings, across any form type or year.
+    Single-key filters pass through as-is; multi-key filters are wrapped
+    in `{"$and": [...]}`. Returns None if no filter requested.
     """
-    vectorstore = get_vectorstore()
-    top_k = k or config.RETRIEVAL_K
-
-    filter_dict: dict[str, object] = {}
+    keys = []
     if ticker:
-        filter_dict["ticker"] = ticker
-    if form_type:
-        filter_dict["form_type"] = form_type
-    if fiscal_year:
-        filter_dict["fiscal_year"] = fiscal_year
+        keys.append({"ticker": ticker.upper()})
+    if year is not None:
+        keys.append({"fiscal_year": year})
 
-    if len(filter_dict) > 1:
-        # Chroma's filter syntax requires $and for multiple conditions.
-        # Use `key` instead of `k` here so we don't shadow the top_k count above.
-        where = {"$and": [{key: val} for key, val in filter_dict.items()]}
-    elif filter_dict:
-        where = filter_dict
-    else:
-        where = None
-
-    return vectorstore.similarity_search(query, k=top_k, filter=where)
+    if not keys:
+        return None
+    if len(keys) == 1:
+        return keys[0]
+    return {"$and": keys}
 
 
-def format_citation(doc: Document) -> str:
-    """Build a short, human-readable citation string from a chunk's metadata."""
-    m = doc.metadata
-    return f"{m['ticker']} {m['form_type']} ({m['fiscal_year']}) \u2014 {m['item']}"
+def _vectorstore() -> Chroma:
+    """Open (or create) the persistent Chroma collection."""
+    embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
+    return Chroma(
+        collection_name=COLLECTION_NAME,
+        embedding_function=embeddings,
+        persist_directory=str(CHROMA_DIR),
+    )
+
+
+def get_retriever(ticker: Optional[str] = None, year: Optional[int] = None, k: int = RETRIEVAL_K):
+    """
+    Get a Chroma retriever, optionally filtered by ticker and/or fiscal year.
+
+    Args:
+        ticker: Filter by ticker, e.g., "AAPL" (optional)
+        year: Filter by fiscal_year, e.g., 2024 (optional)
+        k: Number of top chunks to retrieve (default: RETRIEVAL_K from config)
+
+    Returns:
+        LangChain retriever (use .invoke(query) to fetch chunks)
+    """
+    vectorstore = _vectorstore()
+    where = _build_where(ticker, year)
+    search_kwargs = {"k": k}
+    if where is not None:
+        search_kwargs["filter"] = where
+    return vectorstore.as_retriever(search_kwargs=search_kwargs)
+
+
+def count_for(ticker: Optional[str] = None, year: Optional[int] = None) -> int:
+    """
+    Count chunks in the collection matching the filter, without running
+    a similarity search. Much cheaper than fetching docs just to count.
+    """
+    vectorstore = _vectorstore()
+    where = _build_where(ticker, year)
+    if where is None:
+        return vectorstore._collection.count()
+    # `get` returns matching ids; len(ids) == matching doc count.
+    result = vectorstore._collection.get(where=where, limit=100_000)
+    return len(result.get("ids", []))

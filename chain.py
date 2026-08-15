@@ -1,140 +1,132 @@
-"""Wire the retriever to an LLM: retrieve top-k chunks, build a numbered
-context, and ask ChatOllama to answer strictly from that context with
-citations.
-
-This is what app.py (Streamlit) will call to turn a user's question into a
-sourced answer. Keep temperature at 0 -- for finance we want reproducible,
-conservative answers, not creative ones.
 """
+LLM chain: prompt builder + Ollama call.
+Finance guardrails: cite every claim, refuse to hallucinate, temperature=0.
 
-from __future__ import annotations
+Exposes two interfaces so both the UI (app.py) and the eval/test scripts
+can call into it:
+
+  - answer(question, context_docs) -> str
+        Plain string answer, used by test_chain.py.
+
+  - answer_with_sources(question, ticker=..., form_type=..., fiscal_year=...)
+        Used by app.py and eval/run_eval.py. Pulls docs from the retriever,
+        runs the LLM, and returns:
+            {"answer": str, "sources": [{"metadata": {...}, "page_content": str}, ...]}
+        If the model answer has no citation marker, a [1] fallback is appended
+        pointing at the top-ranked retrieved chunk.
+"""
 
 import re
+from typing import Iterable, List, Optional, Tuple
 
-from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
 from langchain_ollama import ChatOllama
 
-import config
-from retriever import retrieve, format_citation
+from config import OLLAMA_MODEL, RETRIEVAL_K
+from retriever import get_retriever
 
-
-SYSTEM_PROMPT = """You are a financial analyst answering questions using ONLY \
-the filing excerpts provided below. Do not use any outside knowledge and do \
-not guess.
-
-Rules:
-- Every factual claim in your answer must be followed by a citation like [1], \
-[2], referring to the numbered context blocks below.
-- If multiple blocks support a claim, cite all of them, e.g. [1][3].
-- Always write out the full answer in complete sentences. Never respond with \
-only citation markers and no text.
-- If the context only partially answers the question (e.g. some figures are \
-present but a full breakdown/table is not), answer with what IS supported by \
-citations, and explicitly say which specific parts are not available in the \
-retrieved excerpts. Never invent a number to complete a pattern (e.g. a table \
-row) that isn't actually in the context.
-- If the answer is not contained in the provided context, respond exactly: \
-"I don't have enough information in the retrieved filings to answer that." \
-Do not fabricate an answer.
-- Be concise and precise. Prefer exact figures and dates from the filings \
-over paraphrased summaries.
-
-Example of correct output format:
-Question: What was the company's total revenue?
-Answer: Total revenue was $391,035 million [1], up from $383,285 million the \
-prior year [2].
-
-IMPORTANT: Every answer that is not a refusal MUST include at least one citation \
-marker like [1] somewhere in the text. An answer with real content but no \
-citation marker is incorrect output — always add the citation number(s) for \
-the specific chunk(s) you drew the answer from.
-
-Context:
-{context}
-"""
-
-PROMPT = ChatPromptTemplate.from_messages(
-    [
-        ("system", SYSTEM_PROMPT),
-        ("human", "{question}"),
-    ]
-)
-
+CITATION_RE = re.compile(r"\[\d+\]")
 REFUSAL_TEXT = "I don't have enough information in the retrieved filings to answer that."
 
-_CITATION_RE = re.compile(r"\[\d+\]")
+
+def _format_context(docs: Iterable) -> str:
+    """Numbered context blocks the model can cite as [1], [2], ..."""
+    return "\n\n".join(
+        f"[{idx + 1}] {doc.page_content}"
+        for idx, doc in enumerate(docs)
+    )
 
 
-def _build_context(docs: list[Document]) -> str:
-    """Turn retrieved chunks into a numbered context block for the prompt.
+def _build_prompt(question: str, docs: List) -> str:
+    """Finance-aware prompt: no hallucination, mandatory [n] citations."""
+    context_text = _format_context(docs)
+    return (
+        "You are a financial analyst answering questions about SEC filings.\n\n"
+        "CRITICAL RULES:\n"
+        "1. Answer ONLY from the provided context.\n"
+        "2. Do NOT invent or assume any numbers. "
+        "If a figure is not in the context, say: "
+        "'This figure is not disclosed in the provided excerpts.'\n"
+        "3. Cite every factual claim with [n] where n matches the numbered context blocks.\n"
+        "4. If the answer is not in the context, clearly say so.\n\n"
+        f"Question: {question}\n\n"
+        f"Context:\n{context_text}\n\n"
+        "Answer:"
+    )
 
-    Numbering here ([1], [2], ...) must match what the LLM is told to cite,
-    and the same numbering is what the UI's citation panel will key off of.
+
+def _llm_call(prompt: str) -> str:
+    """Invoke Ollama; return the raw answer text."""
+    llm = ChatOllama(model=OLLAMA_MODEL, temperature=0)
+    return llm.invoke(prompt).content
+
+
+def _ensure_citation(answer: str, has_docs: bool) -> str:
     """
-    blocks = []
-    for i, doc in enumerate(docs, start=1):
-        citation = format_citation(doc)
-        blocks.append(f"[{i}] ({citation})\n{doc.page_content}")
-    return "\n\n".join(blocks)
-
-
-def _ensure_citation(answer_text: str, num_sources: int) -> str:
-    """Guarantee at least one citation marker on non-refusal answers.
-
-    Small local models don't always follow the 'always cite' instruction
-    reliably. If the LLM produced real content but forgot every citation
-    marker, append a reference to source [1] (the top-ranked, most relevant
-    retrieved chunk) rather than leaving the claim unsourced.
+    If the LLM produced a real answer (not a refusal) but forgot to cite,
+    append a fallback [1] pointing at the top retrieved chunk. This keeps
+    every non-refusal answer traceable to a source.
     """
-    if answer_text.strip() == REFUSAL_TEXT:
-        return answer_text
-    if _CITATION_RE.search(answer_text):
-        return answer_text
-    if num_sources > 0:
-        return answer_text.rstrip() + " [1]"
-    return answer_text
+    if not has_docs:
+        return answer
+    if REFUSAL_TEXT.lower() in answer.lower():
+        return answer
+    if CITATION_RE.search(answer):
+        return answer
+    return f"{answer.rstrip()} [1]"
 
 
-def answer(
-    question: str,
-    ticker: str | None = None,
-    form_type: str | None = None,
-    fiscal_year: int | None = None,
-    k: int | None = None,
-) -> str:
-    """Answer a question from the filings, citing sources by [n].
-
-    Filters are passed straight through to retriever.retrieve -- see that
-    function's docstring for how they combine.
+def answer(question: str, context_docs: List) -> str:
     """
-    docs = retrieve(question, ticker=ticker, form_type=form_type, fiscal_year=fiscal_year, k=k)
+    Answer a question given pre-retrieved docs. Returns just the answer text.
+    Used by test_chain.py.
+    """
+    if not context_docs:
+        return (
+            "No relevant context found in the ingested filings. "
+            "Please ingest a filing first using the sidebar button."
+        )
 
-    if not docs:
-        return REFUSAL_TEXT
+    try:
+        response = _llm_call(_build_prompt(question, context_docs))
+    except Exception as exc:
+        return (
+            f"Error calling Ollama: {exc}. "
+            "Is Ollama running? Try: `ollama serve` in another terminal."
+        )
+    return _ensure_citation(response, has_docs=bool(context_docs))
 
-    context = _build_context(docs)
 
-    llm = ChatOllama(model=config.OLLAMA_MODEL, temperature=0)
-    chain = PROMPT | llm
-
-    response = chain.invoke({"context": context, "question": question})
-    return _ensure_citation(response.content, len(docs))
+def answer_question(question: str, context_docs: List) -> Tuple[str, List[dict]]:
+    """
+    Compatibility shim for app.py (returns a tuple of answer + citation dicts).
+    """
+    text = answer(question, context_docs)
+    citations = [
+        {
+            "ticker": doc.metadata.get("ticker"),
+            "form_type": doc.metadata.get("form_type"),
+            "fiscal_year": doc.metadata.get("fiscal_year"),
+            "item": doc.metadata.get("item"),
+            "source_path": doc.metadata.get("source_path"),
+        }
+        for doc in context_docs
+    ]
+    return text, citations
 
 
 def answer_with_sources(
     question: str,
-    ticker: str | None = None,
-    form_type: str | None = None,
-    fiscal_year: int | None = None,
-    k: int | None = None,
+    ticker: Optional[str] = None,
+    form_type: Optional[str] = None,
+    fiscal_year: Optional[int] = None,
+    k: int = RETRIEVAL_K,
 ) -> dict:
-    """Same as answer(), but also returns the retrieved chunks for the UI.
-
-    app.py will want this version so it can render an st.expander per cited
-    chunk (ticker / form / Item / source_path) instead of just the raw text.
     """
-    docs = retrieve(question, ticker=ticker, form_type=form_type, fiscal_year=fiscal_year, k=k)
+    End-to-end: retrieve -> prompt -> LLM -> enforce citation -> return.
+    Used by app.py and eval/run_eval.py.
+    """
+    retriever = get_retriever(ticker=ticker, year=fiscal_year, k=k)
+    docs = retriever.invoke(question)
 
     if not docs:
         return {
@@ -142,18 +134,24 @@ def answer_with_sources(
             "sources": [],
         }
 
-    context = _build_context(docs)
+    try:
+        response = _llm_call(_build_prompt(question, docs))
+    except Exception as exc:
+        return {
+            "answer": (
+                f"Error calling Ollama: {exc}. "
+                "Is Ollama running? Try: `ollama serve` in another terminal."
+            ),
+            "sources": [],
+        }
 
-    llm = ChatOllama(model=config.OLLAMA_MODEL, temperature=0)
-    chain = PROMPT | llm
+    answer_text = _ensure_citation(response, has_docs=bool(docs))
 
-    response = chain.invoke({"context": context, "question": question})
-    final_answer = _ensure_citation(response.content, len(docs))
-
-    return {
-        "answer": final_answer,
-        "sources": [
-            {"citation": format_citation(doc), "metadata": doc.metadata, "content": doc.page_content}
-            for doc in docs
-        ],
-    }
+    sources = [
+        {
+            "metadata": dict(doc.metadata),
+            "page_content": doc.page_content,
+        }
+        for doc in docs
+    ]
+    return {"answer": answer_text, "sources": sources}

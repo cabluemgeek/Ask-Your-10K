@@ -1,179 +1,183 @@
-"""Streamlit UI for Ask Your 10-K.
-
-The backend is chain.py + retriever.py + store.py. This file only handles
-the user-facing bits: sidebar filters, chat input, answer rendering, and
-a per-citation expander so users can see where each claim came from.
-
-Run with: streamlit run app.py
+"""
+Streamlit UI: sidebar controls, main chat, retrieved sources expander.
 """
 
-from __future__ import annotations
-
-import subprocess
-import sys
+import streamlit as st
 from pathlib import Path
 
-import streamlit as st
-
-import config
 from chain import answer_with_sources
-from store import get_vectorstore
+from ingest import ingest_filing
+from retriever import count_for, get_retriever
 
+st.set_page_config(page_title="Ask Your 10-K", page_icon="📈", layout="wide")
 
-# --- Page setup --------------------------------------------------------------
-# set_page_config must be the first Streamlit call.
-st.set_page_config(
-    page_title="Ask Your 10-K",
-    page_icon="📊",  # bar chart
-    layout="wide",
+# ============================================================================
+# SIDEBAR
+# ============================================================================
+st.sidebar.title("Ask Your 10-K")
+st.sidebar.caption("Query SEC filings with grounded, cited answers.")
+
+# Ticker input
+ticker = st.sidebar.text_input(
+    "Ticker",
+    value="AAPL",
+    placeholder="e.g., AAPL, MSFT, NVDA",
+    help="Enter stock ticker",
 )
 
+# Form type selector
+form_type = st.sidebar.selectbox(
+    "Form type",
+    ["10-K", "10-Q"],
+    help="Annual (10-K) or quarterly (10-Q) filing",
+)
 
-# --- Cached resources --------------------------------------------------------
-# Streamlit re-runs this script on every interaction. Wrapping the vectorstore
-# in @st.cache_resource means we open Chroma once per session, not per click.
-@st.cache_resource
-def cached_vectorstore():
-    return get_vectorstore()
+# Download filings since (year range)
+st.sidebar.markdown("##### Download filings since")
+download_year = st.sidebar.number_input(
+    "Year",
+    min_value=2015,
+    max_value=2025,
+    value=2024,
+    step=1,
+    help="SEC EDGAR will download the most recent filing for this year",
+)
 
-def get_available_years(ticker: str | None, form_type: str | None) -> list[int]:
-    """List the distinct fiscal years actually present in the store for this filter."""
-    vs = cached_vectorstore()
-    where: dict | None = None
-    conds = []
-    if ticker:
-        conds.append({"ticker": ticker})
-    if form_type:
-        conds.append({"form_type": form_type})
-    if conds:
-        where = conds[0] if len(conds) == 1 else {"$and": conds}
-    result = vs._collection.get(where=where, include=["metadatas"])  # type: ignore[attr-defined]
-    years = {m["fiscal_year"] for m in result["metadatas"] if m.get("fiscal_year")}
-    return sorted(years)
-
-def count_chunks(ticker: str | None, form_type: str | None, fiscal_year: int | None) -> int:
-    """Count chunks in the store, optionally filtered by metadata."""
-    vs = cached_vectorstore()
-    where: dict | None = None
-    if ticker or form_type or fiscal_year:
-        conds = []
-        if ticker:
-            conds.append({"ticker": ticker})
-        if form_type:
-            conds.append({"form_type": form_type})
-        if fiscal_year:
-            conds.append({"fiscal_year": fiscal_year})
-        where = conds[0] if len(conds) == 1 else {"$and": conds}
-    # Chroma's Collection.count() takes no filter; use get() and count ids instead.
-    result = vs._collection.get(where=where, include=[])  # type: ignore[attr-defined]
-    return len(result["ids"])
-
-
-def trigger_ingest(ticker: str, form_type: str, year: int | None) -> str:
-    """Re-run ingest.py as a subprocess so the user sees the same logs as the CLI."""
-    cmd = [sys.executable, "ingest.py", "--ticker", ticker, "--form", form_type]
-    if year is not None:
-        cmd += ["--year", str(year)]
-    result = subprocess.run(cmd, capture_output=True, text=True, cwd=str(config.PROJECT_ROOT))
-    return (result.stdout or "") + (result.stderr or "")
-
-
-# --- Sidebar -----------------------------------------------------------------
-with st.sidebar:
-    st.header("Ask Your 10-K")
-    st.caption("Query SEC filings with grounded, cited answers.")
-
-    ticker = st.text_input("Ticker", value="AAPL", help="e.g. AAPL, MSFT, NVDA").upper().strip()
-    form_type = st.selectbox("Form type", options=["10-K", "10-Q", "8-K"], index=0)
-
-    download_since_year = st.number_input(
-        "Download filings since",
-        min_value=2000,
-        max_value=2030,
-        value=2015,
+# Query fiscal year (All years or specific)
+st.sidebar.markdown("##### Query fiscal year")
+query_year_option = st.sidebar.selectbox(
+    "Filter results by year",
+    ["All years", "Specific year"],
+    help="Retrieve chunks from all ingested filings, or filter by year",
+)
+query_year = None
+if query_year_option == "Specific year":
+    query_year = st.sidebar.number_input(
+        "Fiscal year",
+        min_value=2015,
+        max_value=2025,
+        value=2024,
         step=1,
-        help="Used only when ingesting: fetches every filing dated after January 1 of this year.",
     )
 
-    available_years = sorted(get_available_years(ticker or None, form_type), reverse=True)
-    year_options = ["All years"] + [str(y) for y in available_years]
-    selected_year_label = st.selectbox(
-        "Query fiscal year",
-        options=year_options,
-        index=0,
-        help="Restrict the chat to one fiscal year's filing, or search across all ingested years.",
-    )
-    query_year = None if selected_year_label == "All years" else int(selected_year_label)
+# Ingest button (single filing)
+if st.sidebar.button("Ingest / re-ingest this filing", use_container_width=True):
+    with st.spinner(f"Downloading and ingesting {ticker} {form_type} FY{download_year}..."):
+        try:
+            ingest_filing(ticker=ticker, form=form_type, year=download_year)
+            st.sidebar.success(f"✓ Ingested {ticker} {form_type} FY{download_year}")
+        except Exception as e:
+            st.sidebar.error(f"Failed to ingest: {str(e)[:200]}")
 
-    st.divider()
+# Batch ingest (local files only, no SEC calls)
+BATCH_TICKERS = ["AAPL", "MSFT", "NVDA", "META", "TSLA"]
+BATCH_YEARS = list(range(2020, 2026))
+if st.sidebar.button(
+    f"Batch ingest 5 tickers × FY{BATCH_YEARS[0]}–{BATCH_YEARS[-1]}",
+    use_container_width=True,
+):
+    import re
+    progress = st.sidebar.progress(0.0, text="Starting batch ingest…")
+    status = st.sidebar.empty()
+    n_jobs = len(BATCH_TICKERS) * len(BATCH_YEARS)
+    done = 0
+    failed = []
+    for t in BATCH_TICKERS:
+        for y in BATCH_YEARS:
+            base = Path(f"data/sec-edgar-filings/{t}/10-K")
+            src = None
+            if base.exists():
+                cands = []
+                for acc in base.iterdir():
+                    if not acc.is_dir():
+                        continue
+                    m = re.match(r"\d{10}-(\d{2})-", acc.name)
+                    if m and 2000 + int(m.group(1)) == y and (acc / "primary-document.html").exists():
+                        cands.append((acc.name, acc / "primary-document.html"))
+                if cands:
+                    cands.sort(key=lambda x: x[0])
+                    src = str(cands[-1][1])
+            if not src:
+                status.warning(f"No local file for {t} FY{y}, skipping")
+                done += 1
+                progress.progress(done / n_jobs, text=f"Skipped {t} FY{y}")
+                continue
+            try:
+                status.info(f"Ingesting {t} FY{y}…")
+                ingest_filing(ticker=t, form="10-K", year=y, source_file=src)
+            except Exception as exc:
+                failed.append((t, y, str(exc)[:120]))
+            done += 1
+            progress.progress(done / n_jobs, text=f"{done}/{n_jobs}: {t} FY{y}")
+    progress.empty()
+    if failed:
+        status.error(f"Done with {len(failed)} failures: {failed}")
+    else:
+        status.success(f"✓ Batch ingest complete: {n_jobs} filings")
 
-    # Show how many chunks are in the store for the current selection.
-    try:
-        n = count_chunks(ticker or None, form_type, query_year)
-        st.metric("Chunks for this filter", n)
-    except Exception as exc:
-        st.warning(f"Could not query the store: {exc}")
-        n = 0
+# Show chunk count for this filter (uses a real count, not a similarity search)
+try:
+    chunk_count = count_for(ticker=ticker, year=query_year)
+except Exception:
+    chunk_count = 0
 
-    if st.button("Ingest / re-ingest this filing", use_container_width=True):
-        with st.spinner(f"Downloading + parsing + embedding {ticker} {form_type}..."):
-            log = trigger_ingest(ticker, form_type, int(download_since_year))
-        st.success("Done. Scroll down to ask a question.")
-        with st.expander("Ingest log"):
-            st.code(log, language="text")
-        st.cache_resource.clear()
-        st.rerun()
+st.sidebar.markdown(f"**Chunks for this filter:** {chunk_count}")
 
-    st.divider()
-    st.caption(
-        "Pipeline: SEC EDGAR → HTML parser → chunker → "
-        "Hugging Face embeddings → Chroma → Ollama (llama3.2)."
-    )
-
-
-# --- Main chat area ----------------------------------------------------------
+# ============================================================================
+# MAIN CONTENT
+# ============================================================================
 st.title("Ask Your 10-K")
-st.caption(
-    "Answers are grounded in the retrieved excerpts only. Every factual claim is "
-    "followed by a citation like [1] that maps to a source chunk below."
+st.markdown(
+    "Answers are grounded in the retrieved excerpts only. "
+    "Every factual claim is followed by a citation like **[1]** that maps to a source chunk below."
 )
 
-# Empty state: if nothing is in the store, prompt the user to ingest first.
-if n == 0:
+# Empty state: no filings ingested yet
+if chunk_count == 0:
     st.info(
-        "No chunks found for this filter yet. Click **Ingest / re-ingest this filing** "
-        "in the sidebar to download and index a 10-K. The first ingest takes 2–3 minutes."
+    "📂 **No chunks found for this filter yet.** \n\n"
+    "Click **Ingest / re-ingest this filing** in the sidebar to download and index a 10-K. "
+    "First ingest takes 2–3 minutes."
     )
-    st.stop()
+else:
+    # Chat interface
+    question = st.chat_input("Ask about the filing")
 
-# Chat history (kept in session_state so it persists across re-runs).
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-
-if question := st.chat_input("e.g. What was total revenue in fiscal year 2025?"):
-    st.session_state.messages.append({"role": "user", "content": question})
-    with st.chat_message("user"):
-        st.markdown(question)
-
-    with st.chat_message("assistant"):
-        with st.spinner("Retrieving context and generating answer (30–60s on CPU)..."):
+    if question:
+        with st.spinner("Retrieving and generating answer..."):
             result = answer_with_sources(
                 question,
-                ticker=ticker or None,
+                ticker=ticker,
                 form_type=form_type,
                 fiscal_year=query_year,
             )
-        st.markdown(result["answer"])
+        answer_text = result["answer"]
+        docs = result["sources"]
 
-        if result["sources"]:
-            st.markdown("**Sources**")
-            for i, src in enumerate(result["sources"], start=1):
-                with st.expander(f"[{i}] {src['citation']}"):
-                    st.caption(f"source file: `{src['metadata'].get('source_path', '?')}`")
-                    st.text(src["content"])
+        # Display answer
+        st.markdown(answer_text)
 
-    st.session_state.messages.append({"role": "assistant", "content": result["answer"]})
+        # Retrieved sources expander
+        with st.expander(f"📄 Retrieved sources ({len(docs)} chunks)", expanded=True):
+            for idx, src in enumerate(docs, start=1):
+                meta = src.get("metadata", {}) if isinstance(src, dict) else getattr(src, "metadata", {})
+                ticker_meta = meta.get("ticker", "N/A")
+                form_meta = meta.get("form_type", "N/A")
+                year_meta = meta.get("fiscal_year", "N/A")
+                item_meta = meta.get("item", "")
+
+                caption = f"**[{idx}]** {ticker_meta} · {form_meta} · FY{year_meta}"
+                if item_meta:
+                    caption += f" · {item_meta}"
+                st.markdown(caption)
+
+                page_content = (
+                    src.get("page_content", "")
+                    if isinstance(src, dict)
+                    else getattr(src, "page_content", "")
+                )
+                with st.expander(f"View excerpt", expanded=False):
+                    excerpt = page_content[:800]
+                    if len(page_content) > 800:
+                        excerpt += "..."
+                    st.text(excerpt)

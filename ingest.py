@@ -1,175 +1,174 @@
-"""CLI: download all filings since a given year, parse each, chunk, embed, and
-store them in Chroma.
-
-Usage:
-    python ingest.py --ticker AAPL --form 10-K --year 2015
-
-Pipeline (per filing found): download -> parse -> detect real fiscal year from
-the Cover Page -> merge sections -> chunk -> embed -> upsert into Chroma. Each
-chunk's metadata carries {ticker, form_type, fiscal_year, item, source_path}
-so the retriever/UI can show citations and filter by year later.
+"""
+Ingestion pipeline: download → parse → chunk → embed → upsert to Chroma.
 """
 
-from __future__ import annotations
-
 import argparse
-import re
 from pathlib import Path
+from typing import Optional
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_chroma import Chroma
 from langchain_core.documents import Document
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-import config
-from store import get_vectorstore
+from config import CHROMA_DIR, CHUNK_OVERLAP, CHUNK_SIZE, COLLECTION_NAME, EMBEDDING_MODEL
+from sources.parsers import extract_text
 from sources.sec_client import download_filing
-from sources.parsers import parse_filing, merge_sections
 
 
-# Matches SEC 10-K cover-page language, on the already-parsed (tag-stripped) text:
-#   "For the fiscal year ended September 27, 2025"
-# Tolerant of non-breaking spaces (\xa0) and stray spaces before the comma,
-# both of which show up in real SEC filings and break naive whitespace matching.
-_FY_FROM_COVER_RE = re.compile(
-    r"for the fiscal year ended\s+[A-Za-z]+\s+\d{1,2}\s*,\s*(\d{4})",
-    re.IGNORECASE,
-)
-
-
-def find_all_primary_html(files: list[Path]) -> list[Path]:
-    """Return every primary HTML document out of everything download_filing returned.
-
-    sec_edgar_downloader saves full-submission.txt (raw SGML, not usable) alongside
-    primary-document.html (the real filing) in each accession folder. We want all
-    of the .html ones, one per filing, so multi-year ingestion covers every year.
-    """
-    html_files = [f for f in files if f.suffix.lower() in (".html", ".htm") and f.is_file()]
-    return sorted(html_files)
-
-
-def detect_fiscal_year(html_path: Path) -> int | None:
-    """Find the filing's real fiscal year from its parsed Cover Page section.
-
-    Searches the already-parsed, tag-stripped text (via parse_filing) rather than
-    raw HTML, since SEC's iXBRL tagging often splits the cover-page date across
-    nested tags that a raw-HTML regex won't match. Whitespace is normalized first
-    because SEC filings frequently use non-breaking spaces (\\xa0) here.
-    """
-    try:
-        sections = parse_filing(html_path)
-    except Exception:
-        return None
-
-    cover = next((s for s in sections if s.heading == "Cover Page"), None)
-    if cover is None:
-        return None
-
-    normalized = cover.text.replace("\xa0", " ")
-    m = _FY_FROM_COVER_RE.search(normalized)
-    if not m:
-        return None
-    try:
-        return int(m.group(1))
-    except ValueError:
-        return None
-
-
-def chunk_sections(
-    sections: list,
+def ingest_filing(
     ticker: str,
-    form_type: str,
-    fiscal_year: int | None,
-    source_path: Path,
-) -> list[Document]:
-    """Turn merged Sections into LangChain Documents, chunked with metadata.
-
-    Each chunk keeps track of which Item it came from -- this is what lets the UI
-    render a real citation ("AAPL 10-K, Item 1A. Risk Factors") instead of just
-    dumping raw text at the user.
+    form: str,
+    year: int,
+    source_file: Optional[str] = None,
+) -> Chroma:
     """
+    Download, parse, chunk, embed, and upsert a filing to Chroma.
+
+    Steps:
+      1. Download from SEC EDGAR (skipped if source_file is provided)
+      2. Find and parse the filing (strip boilerplate, keep Item headings)
+      3. Chunk with RecursiveCharacterTextSplitter (preserves section boundaries)
+      4. Embed with sentence-transformers (384-dim, fast, good for finance)
+      5. Upsert to Chroma with metadata (ticker, form_type, fiscal_year, source_path)
+
+    Metadata keys are kept consistent with the existing collection so the
+    retriever can filter on form_type (NOT `form`) across all chunks.
+
+    Args:
+        ticker: Stock ticker, e.g., "AAPL"
+        form: Form type, e.g., "10-K"
+        year: Fiscal year
+        source_file: Optional path to a local primary-document.html to ingest
+                     without re-downloading from SEC EDGAR.
+
+    Returns:
+        Chroma vectorstore instance (for testing)
+    """
+    if source_file:
+        # Local-only path: skip download
+        filing_path = Path(source_file)
+        if not filing_path.exists():
+            raise FileNotFoundError(f"--source-file not found: {filing_path}")
+        print(f"[ingest] Using local filing {filing_path.name}")
+    else:
+        # Step 1: Download
+        print(f"[ingest] Downloading {form} for {ticker} FY{year}...")
+        downloaded_dir = download_filing(ticker=ticker, form=form, year=year)
+
+        # Step 2: Find the filing file (skip index.json, metadata files)
+        # First look for primary-document.html in sec-edgar-filings (preferred format)
+        filing_path = None
+
+        # Look for the nested sec-edgar-filings structure within the downloaded directory
+        sec_edgar_dir = downloaded_dir / "sec-edgar-filings"
+        if sec_edgar_dir.exists():
+            # Navigate to: sec-edgar-filings/[TICKER]/[FORM]/[ACCESSION_NUMBER]/
+            ticker_dir = sec_edgar_dir / ticker.upper()
+            if ticker_dir.exists():
+                form_dir = ticker_dir / form.upper()
+                if form_dir.exists():
+                    # Look for accession number directories
+                    for accession_dir in form_dir.iterdir():
+                        if accession_dir.is_dir():
+                            # FIX: build the path from accession_dir itself,
+                            # which is already the real resolved path on disk
+                            # (previously this was hardcoded to "data/sec-edgar-filings/..."
+                            # which doesn't match the actual nested download location)
+                            primary_doc_path = accession_dir / "primary-document.html"
+                            if primary_doc_path.exists():
+                                filing_path = primary_doc_path
+                                break
+
+        # If not found in sec-edgar-filings, fall back to looking for .htm/.html/.pdf in downloaded_dir
+        if filing_path is None:
+            for candidate in sorted(downloaded_dir.rglob("*")):
+                if candidate.is_file() and candidate.suffix.lower() in {".htm", ".html", ".pdf"}:
+                    filing_path = candidate
+                    break
+
+        if filing_path is None:
+            raise FileNotFoundError(f"No .htm/.html/.pdf filing found in {downloaded_dir} or sec-edgar-filings")
+
+    # Step 2b: Parse
+    print(f"[ingest] Parsing {filing_path.name}...")
+    text = extract_text(filing_path)
+    print(f"[ingest] Extracted {len(text)} characters")
+
+    # Step 3: Chunk
+    print("[ingest] Chunking with RecursiveCharacterTextSplitter...")
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=config.CHUNK_SIZE,
-        chunk_overlap=config.CHUNK_OVERLAP,
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
         separators=["\n\n", "\n", ". ", " ", ""],
     )
+    chunks = splitter.split_text(text)
+    print(f"[ingest] Created {len(chunks)} chunks")
 
-    documents: list[Document] = []
-    for section in sections:
-        chunks = splitter.split_text(section.text)
-        for i, chunk in enumerate(chunks):
-            documents.append(
-                Document(
-                    page_content=chunk,
-                    metadata={
-                        "ticker": ticker,
-                        "form_type": form_type,
-                        "fiscal_year": fiscal_year or 0,
-                        "item": section.heading,
-                        "source_path": str(source_path),
-                        "chunk_index": i,
-                    },
-                )
-            )
-    return documents
-
-
-def ingest_one(ticker: str, form_type: str, html_path: Path, index: int, total: int) -> int:
-    """Run the full parse -> chunk -> embed -> store pipeline for a single filing.
-
-    Returns the number of chunks stored for this filing.
-    """
-    print(f"  [{index}/{total}] {html_path}")
-
-    fiscal_year = detect_fiscal_year(html_path)
-    if fiscal_year is None:
-        print("      !! could not detect fiscal year from cover page -- skipping this filing")
-        return 0
-    print(f"      -> fiscal year: {fiscal_year}")
-
-    raw_sections = parse_filing(html_path)
-    sections = merge_sections(raw_sections)
-    print(f"      -> {len(raw_sections)} raw sections -> {len(sections)} merged")
-
-    documents = chunk_sections(sections, ticker, form_type, fiscal_year, html_path)
-    print(f"      -> {len(documents)} chunks")
-
-    vectorstore = get_vectorstore()
-    ids = [
-        f"{ticker}-{form_type}-{fiscal_year}-{d.metadata['item']}-{d.metadata['chunk_index']}"
-        for d in documents
+    # Step 4: Build Document objects with metadata
+    # NOTE: `form_type` (not `form`) is the key stored in the existing
+    # collection. Keeping the name consistent means the retriever's
+    # filters work across old and new chunks.
+    documents = [
+        Document(
+            page_content=chunk,
+            metadata={
+                "ticker": ticker.upper(),
+                "form_type": form.upper(),
+                "fiscal_year": year,
+                "source_path": str(filing_path),
+            },
+        )
+        for chunk in chunks
     ]
-    vectorstore.add_documents(documents, ids=ids)
-    print(f"      -> stored under fiscal_year={fiscal_year}")
-    return len(documents)
+
+    # Step 5: Embed and upsert
+    print(f"[ingest] Embedding with {EMBEDDING_MODEL}...")
+    embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
+
+    # If the collection already exists, append; otherwise create. This keeps
+    # multiple filings (different tickers / years) in the same collection.
+    print(f"[ingest] Upserting {len(documents)} documents to Chroma...")
+    if CHROMA_DIR.exists() and any(CHROMA_DIR.iterdir()):
+        vectorstore = Chroma(
+            collection_name=COLLECTION_NAME,
+            embedding_function=embeddings,
+            persist_directory=str(CHROMA_DIR),
+        )
+        vectorstore.add_documents(documents)
+    else:
+        vectorstore = Chroma.from_documents(
+            documents=documents,
+            embedding=embeddings,
+            collection_name=COLLECTION_NAME,
+            persist_directory=str(CHROMA_DIR),
+        )
+
+    print(f"[ingest] Ingestion complete. {len(documents)} documents added to {COLLECTION_NAME}")
+    return vectorstore
 
 
-def ingest(ticker: str, form_type: str, since_year: int | None) -> None:
-    print(f"[1/2] Downloading all {form_type} filings for {ticker} since {since_year}...")
-    files = download_filing(ticker, form_type, since_year)
-    print(f"      -> {len(files)} files/dirs found on disk")
-
-    html_paths = find_all_primary_html(files)
-    if not html_paths:
-        print("      !! No primary HTML documents found. Nothing to ingest.")
-        return
-    print(f"      -> {len(html_paths)} distinct filings to process")
-
-    print("[2/2] Processing each filing (parse -> chunk -> embed -> store)...")
-    total_chunks = 0
-    for i, html_path in enumerate(html_paths, start=1):
-        total_chunks += ingest_one(ticker, form_type, html_path, i, len(html_paths))
-
-    print()
-    print(f"Done. Stored {total_chunks} chunks across {len(html_paths)} filings in collection '{config.COLLECTION_NAME}'.")
-    print(f"Persisted to {config.CHROMA_DIR}")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Download, parse, chunk, embed, and store all filings since a given year.")
-    parser.add_argument("--ticker", required=True, help="e.g. AAPL")
-    parser.add_argument("--form", required=True, help="e.g. 10-K")
-    parser.add_argument("--year", type=int, default=None, help="download all filings after Jan 1 of this year")
+def main():
+    """CLI entry point."""
+    parser = argparse.ArgumentParser(
+        description="Ingest a filing: download → parse → chunk → embed → store"
+    )
+    parser.add_argument("--ticker", required=True, help="Stock ticker, e.g., AAPL")
+    parser.add_argument("--form", default="10-K", help="Form type, default: 10-K")
+    parser.add_argument("--year", type=int, required=True, help="Fiscal year, e.g., 2024")
+    parser.add_argument(
+        "--source-file",
+        default=None,
+        help="Path to a local primary-document.html to ingest (skip SEC download).",
+    )
     args = parser.parse_args()
-    ingest(args.ticker, args.form, args.year)
+
+    ingest_filing(
+        ticker=args.ticker,
+        form=args.form,
+        year=args.year,
+        source_file=args.source_file,
+    )
 
 
 if __name__ == "__main__":
