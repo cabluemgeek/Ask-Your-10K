@@ -4,7 +4,7 @@ A local, citation-grounded RAG (Retrieval-Augmented Generation) assistant for SE
 
 Built as a finance × GenAI portfolio project: it demonstrates the full RAG stack (embeddings, vector search, retrieval, prompt engineering, grounded generation) applied to real financial documents where **verifiability matters more than fluency**.
 
-## Why this exists
+## Why this exists ?
 
 Generic chatbots will confidently answer financial questions with numbers they made up. This project takes the opposite approach: every factual claim in an answer must be tied to a citation `[n]` that maps to a real, retrieved excerpt from an actual SEC filing. If the answer isn't in the filings that were ingested, the assistant says so instead of guessing.
 
